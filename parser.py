@@ -1,5 +1,5 @@
 """
-OD Sorozat Playbook PDF Parser
+OD Sorozat Playbook PDF Parser (v2 – rugalmas, több szekciót és eltérő oszlopokat is kezel)
 Kizárólag pypdf layout-módot használ, így könnyű, gyors és később bármilyen
 mobil backendbe (FastAPI) vagy botba változtatás nélkül átemelhető.
 """
@@ -19,8 +19,8 @@ def _norm_spaces(text: str) -> str:
 def _parse_hu_float(raw: str) -> Optional[float]:
     if not raw:
         return None
-    s = raw.strip().replace("\u2212", "-").replace("–", "-").replace(" ", "")
-    m = re.search(r"([+-]?\d+(?:,\d+)?)", s)
+    s = raw.strip().replace("\u2212", "-").replace("–", "-").replace("—", "-").replace(" ", "")
+    m = re.search(r"([+-]?\d+(?:[,.]\d+)?)", s)
     if not m:
         return None
     try:
@@ -50,26 +50,40 @@ def _join_wrapped_lines(lines: List[str]) -> str:
     return _norm_spaces(out)
 
 
-def _slice_columns(line: str, col_starts: List[int]) -> List[str]:
-    cells = []
-    for i, start in enumerate(col_starts):
-        end = col_starts[i + 1] if i + 1 < len(col_starts) else len(line)
+def _find_dynamic_columns(
+    header_line: str,
+    col_specs: List[Tuple[str, str]],
+    required_keys: List[str],
+) -> Optional[List[Tuple[str, int]]]:
+    """
+    Rugalmas oszlopfejléc-kereső regex alapon.
+    Kezeli, ha néhány opcionális oszlop (pl. 'Változás' az 1. szekcióban) hiányzik,
+    vagy ha a pypdf több szóközt tesz a fejléc szavai közé.
+    """
+    found: List[Tuple[str, int]] = []
+    search_from = 0
+    for key, pattern in col_specs:
+        m = re.search(pattern, header_line[search_from:], re.I)
+        if m:
+            abs_pos = search_from + m.start()
+            found.append((key, abs_pos))
+            search_from = abs_pos + max(1, len(m.group(0)))
+
+    found_keys = {k for k, _ in found}
+    if not all(rk in found_keys for rk in required_keys):
+        return None
+    found.sort(key=lambda item: item[1])
+    return found
+
+
+def _slice_named_columns(line: str, cols: List[Tuple[str, int]]) -> Dict[str, str]:
+    cells: Dict[str, str] = {}
+    for i, (key, start) in enumerate(cols):
+        end = cols[i + 1][1] if i + 1 < len(cols) else len(line)
         s = max(0, start - 2) if i > 0 else 0
-        e = max(s, end - 2) if i + 1 < len(col_starts) else len(line)
-        cells.append(line[s:e].strip())
+        e = max(s, end - 2) if i + 1 < len(cols) else len(line)
+        cells[key] = line[s:e].strip()
     return cells
-
-
-def _find_col_starts(header_line: str, headers: List[str]) -> Optional[List[int]]:
-    starts = []
-    pos = 0
-    for h in headers:
-        idx = header_line.find(h, pos)
-        if idx == -1:
-            return None
-        starts.append(idx)
-        pos = idx + len(h)
-    return starts
 
 
 def _is_footer(line: str) -> bool:
@@ -81,6 +95,25 @@ def _is_footer(line: str) -> bool:
     if re.fullmatch(r"\d{1,2}", s):
         return True
     return False
+
+
+def _is_major_section_header(line: str) -> bool:
+    s = line.strip()
+    return bool(
+        re.match(r"^\d+\.\s*szekció\s*[·•|–-]", s, re.I)
+        or re.match(r"^(?:Módszer és hiányok|Függelék|Strike-tábla|Napi összefoglaló)\b", s, re.I)
+    )
+
+
+def _is_subsection_header(line: str) -> bool:
+    s = line.strip()
+    return bool(
+        re.match(
+            r"^\d+\.\s+(?:A szekció|Visszanézés|Mi változott|Piaci kép|Szintek|Playbookok|Összefoglal|Zárás)",
+            s,
+            re.I,
+        )
+    )
 
 
 @dataclass
@@ -219,7 +252,7 @@ def _classify_level(row: LevelRow) -> None:
     row.reading_diff = "két kiolvasás eltér" in chg
     row.strongest_hold = "legerősebb hold" in lbl
 
-    m_cap = re.search(r"fölötte cap\s*(\d{4})", lbl)
+    m_cap = re.search(r"fölötte cap\s*(\d{4,5})", lbl)
     if m_cap:
         row.has_cap_above = float(m_cap.group(1))
 
@@ -261,22 +294,21 @@ def _enrich_playbook(pb: PlaybookRow) -> None:
     elif "lefelé" in name_l or "alatt" in name_l or "alatt" in ha_l:
         pb.trigger_type = "hold_below"
 
-    rng = re.search(r"(\d{4})\s*[–-]\s*(\d{4})", pb.name) or re.search(
-        r"(\d{4})\s*[–-]\s*(\d{4})", pb.condition_ha
+    rng = re.search(r"(\d{4,5})\s*[–−-]\s*(\d{4,5})", pb.name) or re.search(
+        r"(\d{4,5})\s*[–−-]\s*(\d{4,5})", pb.condition_ha
     )
     if rng:
         a, b = float(rng.group(1)), float(rng.group(2))
         pb.trigger_low, pb.trigger_high = min(a, b), max(a, b)
     else:
-        m_lvl = re.search(r"(\d{4})", pb.name) or re.search(r"(\d{4})", pb.condition_ha)
+        m_lvl = re.search(r"(\d{4,5})", pb.name) or re.search(r"(\d{4,5})", pb.condition_ha)
         if m_lvl:
             v = float(m_lvl.group(1))
             pb.trigger_low = pb.trigger_high = v
 
-    # Elsődleges célárak kinyerése (zárójeles megjegyzések és 'útközben' rész nélkül)
     clean_tgt = re.sub(r"\([^)]*\)", "", pb.next_level_text)
     clean_tgt = re.split(r"útközben", clean_tgt, flags=re.I)[0]
-    raw_strikes = [float(x) for x in re.findall(r"\b(\d{4})\b", clean_tgt)]
+    raw_strikes = [float(x) for x in re.findall(r"\b(\d{4,5})\b", clean_tgt)]
     seen = set()
     pb.targets = []
     for s in raw_strikes:
@@ -285,15 +317,30 @@ def _enrich_playbook(pb: PlaybookRow) -> None:
             pb.targets.append(s)
 
     inv_l = pb.invalidation_text.lower()
-    m_inv = re.search(r"(\d{4})\s*(alatt|fölött|felett)", inv_l)
+    m_inv = re.search(r"(\d{4,5})\s*(alatt|fölött|felett)", inv_l)
     if m_inv:
         pb.inv_level = float(m_inv.group(1))
         pb.inv_side = "below" if "alatt" in m_inv.group(2) else "above"
-    m_far = re.search(r"egy\s*(\d{4})\s*(alatt|fölött|felett)", inv_l)
+    m_far = re.search(r"egy\s*(\d{4,5})\s*(alatt|fölött|felett)", inv_l)
     if m_far:
         pb.inv_far_level = float(m_far.group(1))
     elif pb.inv_level is not None and pb.inv_side is not None:
         pb.inv_far_level = pb.inv_level - 3.0 if pb.inv_side == "below" else pb.inv_level + 3.0
+
+
+def _slice_latest_section_lines(lines: List[str]) -> List[str]:
+    """
+    Ha egy PDF több teljes szekciót is tartalmaz, a legutolsó (legfrissebb)
+    szekciótól kezdődő sorokat adja vissza.
+    """
+    sec_indices = [
+        i
+        for i, ln in enumerate(lines)
+        if re.match(r"^\d+\.\s*szekció\s*[·•|–-]\s*\d{2}:\d{2}\s*ET", ln.strip(), re.I)
+    ]
+    if not sec_indices:
+        return lines
+    return lines[sec_indices[-1] :]
 
 
 def parse_playbook_pdf(file_obj: BinaryIO | str | bytes) -> ParsedPlaybook:
@@ -308,7 +355,8 @@ def parse_playbook_pdf(file_obj: BinaryIO | str | bytes) -> ParsedPlaybook:
 
     res = ParsedPlaybook()
 
-    m_date = re.search(r"OD sorozat\s*(\d{4}-\d{2}-\d{2})", full_plain)
+    # 1. Alap fejléc adatok (1. oldal / teljes dokumentum)
+    m_date = re.search(r"OD sorozat\s*(\d{4}-\d{2}-\d{2})", full_plain, re.I)
     if m_date:
         res.date = m_date.group(1)
 
@@ -316,59 +364,73 @@ def parse_playbook_pdf(file_obj: BinaryIO | str | bytes) -> ParsedPlaybook:
     if m_sym:
         res.symbol = m_sym.group(1)
 
-    m_mode = re.search(r"Mód:\s*([^\s·]+)", full_plain)
+    m_mode = re.search(r"Mód:\s*([^\s·•]+)", full_plain)
     if m_mode:
         res.mode = m_mode.group(1)
 
-    m_sec = re.search(
-        r"(\d+)\.\s*szekció\s*·\s*(\d{2}:\d{2})\s*ET\s*·\s*([^\n]+)", full_plain
+    # 2. A legutolsó (legfrissebb) teljes szekció kiválasztása
+    sec_matches = list(
+        re.finditer(
+            r"(\d+)\.\s*szekció\s*[·•|–-]\s*(\d{2}:\d{2})\s*ET\s*[·•|–-]?\s*([^\n]*)",
+            full_plain,
+            re.I,
+        )
     )
-    if m_sec:
-        res.section_num = int(m_sec.group(1))
-        res.section_et = m_sec.group(2)
-        res.section_title = m_sec.group(3).strip()
+    if sec_matches:
+        last_sec = sec_matches[-1]
+        res.section_num = int(last_sec.group(1))
+        res.section_et = last_sec.group(2)
+        res.section_title = last_sec.group(3).strip()
+        active_plain = full_plain[last_sec.start() :]
+    else:
+        active_plain = full_plain
 
-    m_price = re.search(r"Ár\s+([\d,]+)", full_plain)
+    m_price = re.search(r"Ár\s+([\d,]+)", active_plain)
     if m_price:
         res.snapshot_price = _parse_hu_float(m_price.group(1))
 
     m_range = re.search(
-        r"tartomány\s+(\d{4})\s*\(weak spot\)\s*[–-]\s*(\d{4})\s*\(ceiling\)",
-        full_plain,
+        r"tartomány\s+(\d{4,5})\s*\(weak spot\)\s*[–−-]\s*(\d{4,5})\s*\(ceiling\)",
+        active_plain,
+        re.I,
     )
     if m_range:
         res.weak_spot = float(m_range.group(1))
         res.ceiling = float(m_range.group(2))
 
     m_today_gex = re.search(
-        r"mai nettó\s*([+-−–]?\d+(?:,\d+)?)\s*\(([^)]+)\)", full_plain
+        r"mai nettó\s*([+-−–]?\d+(?:,\d+)?)\s*\(([^)]+)\)", active_plain, re.I
     )
     if m_today_gex:
         res.today_net_gex = _parse_hu_float(m_today_gex.group(1))
         res.today_regime = m_today_gex.group(2).strip()
 
     m_map_gex = re.search(
-        r"térkép nettó\s*([+-−–]?\d+(?:,\d+)?)\s*\(([^)]+)\)", full_plain
+        r"térkép nettó\s*([+-−–]?\d+(?:,\d+)?)\s*\(([^)]+)\)", active_plain, re.I
     )
     if m_map_gex:
         res.map_net_gex = _parse_hu_float(m_map_gex.group(1))
         res.map_regime = m_map_gex.group(2).strip()
 
     m_next3 = re.search(
-        r"következő három lejárat\s*([+-−–]?\d+(?:,\d+)?)", full_plain
+        r"következő három lejárat\s*([+-−–]?\d+(?:,\d+)?)", active_plain, re.I
     )
     if m_next3:
         res.next_3_exp_gex = _parse_hu_float(m_next3.group(1))
 
-    m_sig = re.search(r"napi 1σ\s*([\d,]+)\s*pont", full_plain)
+    m_sig = re.search(r"napi 1σ\s*([\d,]+)\s*pont", active_plain, re.I)
     if m_sig:
         res.daily_1sigma = _parse_hu_float(m_sig.group(1))
 
-    m_next_rep = re.search(r"Playbookok a következő riportig\s*\((\d{2}:\d{2})\)", full_plain)
+    m_next_rep = re.search(
+        r"Playbookok\s+a\s+következő\s+riportig\s*\((\d{2}:\d{2})\)", active_plain, re.I
+    )
     if m_next_rep:
         res.next_report_et = m_next_rep.group(1)
 
-    m_figy = re.search(r"(Figyelem:[^\n]+(?:\n[^\n]+)?)(?=\n1\.|\n\d\.)", full_plain)
+    m_figy = re.search(
+        r"(Figyelem:[^\n]+(?:\n[^\n]+)?)(?=\n1\.|\n\d\.)", active_plain
+    )
     if m_figy:
         res.drift_warning = _norm_spaces(m_figy.group(1))
         m_lp = re.search(r"(\d{2}:\d{2})-kor\s+([\d,]+)", res.drift_warning)
@@ -376,10 +438,11 @@ def parse_playbook_pdf(file_obj: BinaryIO | str | bytes) -> ParsedPlaybook:
             res.drift_live_time_et = m_lp.group(1)
             res.drift_live_price = _parse_hu_float(m_lp.group(2))
 
+    # Mi változott bullet-ek (bármilyen fejezetszámmal)
     m_chg_blk = re.search(
-        r"3\.\s*Mi változott[^\n]*\n(.*?)(?=\n4\.\s*Piaci kép)",
-        full_plain,
-        re.S,
+        r"(?:\d+\.\s*)?Mi változott[^\n]*\n(.*?)(?=\n(?:\d+\.\s*)?Piaci kép|\n(?:\d+\.\s*)?Szintek)",
+        active_plain,
+        re.S | re.I,
     )
     if m_chg_blk:
         cleaned_lines = [ln for ln in m_chg_blk.group(1).splitlines() if not _is_footer(ln)]
@@ -388,16 +451,19 @@ def parse_playbook_pdf(file_obj: BinaryIO | str | bytes) -> ParsedPlaybook:
             if txt:
                 res.changes.append(txt)
 
+    # Layout-alapú táblázat-feldolgozás a legfrissebb szekcióból
     all_layout_lines: List[str] = []
     for pg in pages_layout:
         for ln in pg.splitlines():
             if not _is_footer(ln):
                 all_layout_lines.append(ln)
 
-    res.reviews = _parse_reviews_table(all_layout_lines)
-    res.market_picture = _parse_market_picture_table(all_layout_lines)
-    res.levels, res.thresholds_note = _parse_levels_table(all_layout_lines)
-    res.playbooks = _parse_playbooks_table(all_layout_lines)
+    latest_layout_lines = _slice_latest_section_lines(all_layout_lines)
+
+    res.reviews = _parse_reviews_table(latest_layout_lines)
+    res.market_picture = _parse_market_picture_table(latest_layout_lines)
+    res.levels, res.thresholds_note = _parse_levels_table(latest_layout_lines)
+    res.playbooks = _parse_playbooks_table(latest_layout_lines)
 
     return res
 
@@ -405,50 +471,58 @@ def parse_playbook_pdf(file_obj: BinaryIO | str | bytes) -> ParsedPlaybook:
 def _parse_reviews_table(lines: List[str]) -> List[ReviewRow]:
     rows: List[ReviewRow] = []
     in_sec = False
-    col_starts: Optional[List[int]] = None
-    cur: Optional[List[List[str]]] = None
+    cols: Optional[List[Tuple[str, int]]] = None
+    cur: Optional[Dict[str, List[str]]] = None
+
+    col_specs = [
+        ("pb", r"\bPB\b"),
+        ("mit", r"Mit\s+mondott"),
+        ("cimke", r"Címke"),
+        ("mi", r"Mi\s+történt"),
+        ("vf", r"Vol\s*/\s*flow"),
+    ]
 
     def flush():
         nonlocal cur
         if cur:
-            pb = _join_wrapped_lines(cur[0])
+            pb = _join_wrapped_lines(cur.get("pb", []))
             if re.fullmatch(r"[A-Z]", pb):
                 rows.append(
                     ReviewRow(
                         pb=pb,
-                        mit_mondott=_join_wrapped_lines(cur[1]),
-                        cimke=_join_wrapped_lines(cur[2]),
-                        mi_tortent=_join_wrapped_lines(cur[3]),
-                        vol_flow=_join_wrapped_lines(cur[4]),
+                        mit_mondott=_join_wrapped_lines(cur.get("mit", [])),
+                        cimke=_join_wrapped_lines(cur.get("cimke", [])),
+                        mi_tortent=_join_wrapped_lines(cur.get("mi", [])),
+                        vol_flow=_join_wrapped_lines(cur.get("vf", [])),
                     )
                 )
         cur = None
 
     for ln in lines:
         s = ln.strip()
-        if re.match(r"^2\.\s*Visszanézés", s):
+        if re.match(r"^(?:\d+\.\s*)?Visszanézés\b", s, re.I):
             in_sec = True
             continue
-        if in_sec and (s.startswith("Szint (") or re.match(r"^3\.\s*Mi változott", s)):
+        if in_sec and (s.startswith("Szint (") or _is_subsection_header(s) or _is_major_section_header(s)):
             flush()
             break
         if not in_sec:
             continue
-        if col_starts is None:
-            cs = _find_col_starts(ln, ["PB", "Mit mondott", "Címke", "Mi történt", "Vol / flow"])
-            if cs:
-                col_starts = cs
+        if cols is None:
+            found = _find_dynamic_columns(ln, col_specs, required_keys=["pb", "cimke"])
+            if found:
+                cols = found
             continue
         if not s:
             continue
-        cells = _slice_columns(ln, col_starts)
-        if re.fullmatch(r"[A-Z]", cells[0]):
+        cells = _slice_named_columns(ln, cols)
+        if re.fullmatch(r"[A-Z]", cells.get("pb", "")):
             flush()
-            cur = [[c] for c in cells]
+            cur = {k: [v] if v else [] for k, v in cells.items()}
         elif cur is not None:
-            for i, c in enumerate(cells):
-                if c:
-                    cur[i].append(c)
+            for k, v in cells.items():
+                if v:
+                    cur.setdefault(k, []).append(v)
     flush()
     return rows
 
@@ -456,10 +530,15 @@ def _parse_reviews_table(lines: List[str]) -> List[ReviewRow]:
 def _parse_market_picture_table(lines: List[str]) -> Dict[str, str]:
     out: Dict[str, str] = {}
     in_sec = False
-    col_starts: Optional[List[int]] = None
+    cols: Optional[List[Tuple[str, int]]] = None
     cur_key: List[str] = []
     cur_val: List[str] = []
     known_keys = {"Állapot", "Hol áll az ár", "Hogyan", "Bias", "Vol", "Charm", "Flow"}
+
+    col_specs = [
+        ("sor", r"\bSor\b"),
+        ("olvasat", r"\bOlvasat\b"),
+    ]
 
     def flush():
         nonlocal cur_key, cur_val
@@ -472,31 +551,33 @@ def _parse_market_picture_table(lines: List[str]) -> Dict[str, str]:
 
     for ln in lines:
         s = ln.strip()
-        if re.match(r"^4\.\s*Piaci kép", s):
+        if re.match(r"^(?:\d+\.\s*)?Piaci kép\b", s, re.I):
             in_sec = True
             continue
-        if in_sec and re.match(r"^5\.\s*Szintek", s):
+        if in_sec and (_is_subsection_header(s) or _is_major_section_header(s)):
             flush()
             break
         if not in_sec:
             continue
-        if col_starts is None:
-            cs = _find_col_starts(ln, ["Sor", "Olvasat"])
-            if cs:
-                col_starts = cs
+        if cols is None:
+            found = _find_dynamic_columns(ln, col_specs, required_keys=["sor", "olvasat"])
+            if found:
+                cols = found
             continue
         if not s:
             continue
-        cells = _slice_columns(ln, col_starts)
-        if cells[0] in known_keys:
+        cells = _slice_named_columns(ln, cols)
+        c0 = cells.get("sor", "")
+        c1 = cells.get("olvasat", "")
+        if c0 in known_keys:
             flush()
-            cur_key = [cells[0]]
-            cur_val = [cells[1]]
+            cur_key = [c0]
+            cur_val = [c1]
         elif cur_key:
-            if cells[0]:
-                cur_key.append(cells[0])
-            if cells[1]:
-                cur_val.append(cells[1])
+            if c0:
+                cur_key.append(c0)
+            if c1:
+                cur_val.append(c1)
     flush()
     return out
 
@@ -506,16 +587,26 @@ def _parse_levels_table(lines: List[str]) -> Tuple[List[LevelRow], str]:
     thresholds_lines: List[str] = []
     in_sec = False
     in_note = False
-    col_starts: Optional[List[int]] = None
-    cur: Optional[List[List[str]]] = None
+    cols: Optional[List[Tuple[str, int]]] = None
+    cur: Optional[Dict[str, List[str]]] = None
+
+    col_specs = [
+        ("szint", r"\bSzint\b"),
+        ("cimke", r"\bCímke\b"),
+        ("tav", r"Táv\.?|Távolság"),
+        ("mai_gex", r"Mai\s+GEX"),
+        ("terkep", r"Térkép"),
+        ("ugyfelek", r"Ügyfelek"),
+        ("valtozas", r"Változás"),
+    ]
 
     def flush():
         nonlocal cur
         if not cur:
             return
-        strike_raw = _join_wrapped_lines(cur[0])
-        m_rng = re.match(r"^(\d{4})\s*[–-]\s*(\d{4})$", strike_raw)
-        m_one = re.match(r"^(\d{4})$", strike_raw)
+        strike_raw = _join_wrapped_lines(cur.get("szint", []))
+        m_rng = re.match(r"^(\d{4,5})\s*[–−-]\s*(\d{4,5})$", strike_raw)
+        m_one = re.match(r"^(\d{4,5})$", strike_raw)
         if m_rng:
             lo, hi = float(m_rng.group(1)), float(m_rng.group(2))
             if lo > hi:
@@ -526,7 +617,7 @@ def _parse_levels_table(lines: List[str]) -> Tuple[List[LevelRow], str]:
             cur = None
             return
 
-        today_raw = _join_wrapped_lines(cur[3])
+        today_raw = _join_wrapped_lines(cur.get("mai_gex", []))
         today_live = None
         today_live_time = None
         m_live = re.search(r"\((\d{2}:\d{2}):\s*([+-−–]?\d+(?:,\d+)?)\)", today_raw)
@@ -536,23 +627,23 @@ def _parse_levels_table(lines: List[str]) -> Tuple[List[LevelRow], str]:
         today_base_str = re.sub(r"\([^)]*\)", "", today_raw)
         today_gex = _parse_hu_float(today_base_str)
 
-        map_raw = _join_wrapped_lines(cur[4])
+        map_raw = _join_wrapped_lines(cur.get("terkep", []))
         map_gex = _parse_hu_float(map_raw)
 
         row = LevelRow(
             strike_label=strike_raw,
             low=lo,
             high=hi,
-            label_text=_join_wrapped_lines(cur[1]),
-            dist_text=_join_wrapped_lines(cur[2]),
+            label_text=_join_wrapped_lines(cur.get("cimke", [])),
+            dist_text=_join_wrapped_lines(cur.get("tav", [])),
             today_gex=today_gex,
             today_gex_live=today_live,
             today_gex_live_time=today_live_time,
             today_gex_raw=today_raw,
             map_gex=map_gex,
             map_gex_raw=map_raw,
-            customers=_join_wrapped_lines(cur[5]),
-            change_text=_join_wrapped_lines(cur[6]),
+            customers=_join_wrapped_lines(cur.get("ugyfelek", [])),
+            change_text=_join_wrapped_lines(cur.get("valtozas", [])),
         )
         _classify_level(row)
         levels.append(row)
@@ -560,10 +651,14 @@ def _parse_levels_table(lines: List[str]) -> Tuple[List[LevelRow], str]:
 
     for ln in lines:
         s = ln.strip()
-        if re.match(r"^5\.\s*Szintek", s):
+        if re.match(r"^(?:\d+\.\s*)?Szintek\b", s, re.I):
             in_sec = True
+            in_note = False
             continue
-        if in_sec and re.match(r"^6\.\s*Playbookok", s):
+        if in_sec and (
+            re.match(r"^(?:\d+\.\s*)?Playbookok\b", s, re.I)
+            or _is_major_section_header(s)
+        ):
             flush()
             break
         if not in_sec:
@@ -577,24 +672,24 @@ def _parse_levels_table(lines: List[str]) -> Tuple[List[LevelRow], str]:
             if s:
                 thresholds_lines.append(s)
             continue
-        cs = _find_col_starts(
-            ln, ["Szint", "Címke", "Táv.", "Mai GEX", "Térkép", "Ügyfelek", "Változás"]
-        )
-        if cs:
+
+        # Oldaltörésnél ismétlődő táblázat-fejléc (rugalmas oszlopokkal)
+        found = _find_dynamic_columns(ln, col_specs, required_keys=["szint", "cimke", "mai_gex"])
+        if found:
             flush()
-            col_starts = cs
+            cols = found
             continue
-        if col_starts is None or not s:
+        if cols is None or not s:
             continue
 
-        cells = _slice_columns(ln, col_starts)
-        if re.match(r"^\d{4}", cells[0]):
+        cells = _slice_named_columns(ln, cols)
+        if re.match(r"^\d{4,5}", cells.get("szint", "")):
             flush()
-            cur = [[c] for c in cells]
+            cur = {k: [v] if v else [] for k, v in cells.items()}
         elif cur is not None:
-            for i, c in enumerate(cells):
-                if c:
-                    cur[i].append(c)
+            for k, v in cells.items():
+                if v:
+                    cur.setdefault(k, []).append(v)
 
     flush()
     return levels, _norm_spaces(" ".join(thresholds_lines))
@@ -603,25 +698,36 @@ def _parse_levels_table(lines: List[str]) -> Tuple[List[LevelRow], str]:
 def _parse_playbooks_table(lines: List[str]) -> List[PlaybookRow]:
     pbs: List[PlaybookRow] = []
     in_sec = False
-    col_starts: Optional[List[int]] = None
-    cur: Optional[List[List[str]]] = None
+    cols: Optional[List[Tuple[str, int]]] = None
+    cur: Optional[Dict[str, List[str]]] = None
+
+    col_specs = [
+        ("code", r"\bPB\b"),
+        ("nev", r"\bNév\b"),
+        ("ha", r"\bHa\b"),
+        ("megerosites", r"Megerősítés"),
+        ("trade", r"\bTrade\b"),
+        ("kovetkezo", r"Következő\s+szint|Következő|Cél"),
+        ("ervenytelen", r"Érvénytelen"),
+        ("modositok", r"Módosítók"),
+    ]
 
     def flush():
         nonlocal cur
         if not cur:
             return
-        code = _join_wrapped_lines(cur[0])
+        code = _join_wrapped_lines(cur.get("code", []))
         if re.fullmatch(r"[A-Z]", code):
             pb = PlaybookRow(
                 code=code,
-                name=_join_wrapped_lines(cur[1]),
-                condition_ha=_join_wrapped_lines(cur[2]),
-                confirmation=_join_wrapped_lines(cur[3]),
-                trade_raw=_join_wrapped_lines(cur[4]),
+                name=_join_wrapped_lines(cur.get("nev", [])),
+                condition_ha=_join_wrapped_lines(cur.get("ha", [])),
+                confirmation=_join_wrapped_lines(cur.get("megerosites", [])),
+                trade_raw=_join_wrapped_lines(cur.get("trade", [])),
                 direction="NEUTRAL",
-                next_level_text=_join_wrapped_lines(cur[5]),
-                invalidation_text=_join_wrapped_lines(cur[6]),
-                modifiers=_join_wrapped_lines(cur[7]),
+                next_level_text=_join_wrapped_lines(cur.get("kovetkezo", [])),
+                invalidation_text=_join_wrapped_lines(cur.get("ervenytelen", [])),
+                modifiers=_join_wrapped_lines(cur.get("modositok", [])),
             )
             _enrich_playbook(pb)
             pbs.append(pb)
@@ -629,32 +735,32 @@ def _parse_playbooks_table(lines: List[str]) -> List[PlaybookRow]:
 
     for ln in lines:
         s = ln.strip()
-        if re.match(r"^6\.\s*Playbookok", s):
+        if re.match(r"^(?:\d+\.\s*)?Playbookok\b", s, re.I):
             in_sec = True
             continue
-        if in_sec and (s.startswith("Módszer és hiányok") or s.startswith("Függelék")):
+        if in_sec and (_is_major_section_header(s)):
             flush()
             break
         if not in_sec:
             continue
-        if col_starts is None:
-            cs = _find_col_starts(
-                ln,
-                ["Név", "Ha", "Megerősítés", "Trade", "Következő szint", "Érvénytelen", "Módosítók"],
-            )
-            if cs:
-                col_starts = [0] + cs
+        if cols is None:
+            found = _find_dynamic_columns(ln, col_specs, required_keys=["nev", "ha", "trade"])
+            if found:
+                # Ha nincs külön 'PB' fejléc, a kód oszlop (A, B, C, D) a 0. indextől a 'Név'-ig tart
+                if not any(k == "code" for k, _ in found):
+                    found = [("code", 0)] + found
+                cols = found
             continue
         if not s:
             continue
-        cells = _slice_columns(ln, col_starts)
-        if re.fullmatch(r"[A-Z]", cells[0]):
+        cells = _slice_named_columns(ln, cols)
+        if re.fullmatch(r"[A-Z]", cells.get("code", "")):
             flush()
-            cur = [[c] for c in cells]
+            cur = {k: [v] if v else [] for k, v in cells.items()}
         elif cur is not None:
-            for i, c in enumerate(cells):
-                if c:
-                    cur[i].append(c)
+            for k, v in cells.items():
+                if v:
+                    cur.setdefault(k, []).append(v)
 
     flush()
     return pbs
