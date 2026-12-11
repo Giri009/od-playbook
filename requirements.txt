@@ -1,0 +1,7 @@
+streamlit>=1.39.0
+pypdf>=5.0.0
+pandas>=2.2.0
+plotly>=5.24.0
+yfinance>=0.2.50
+google-genai>=1.0.0
+pillow>=10.4.0
